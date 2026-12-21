@@ -1,0 +1,5 @@
+# Byte-stable files: served text that gets hashed, and migrations, whose sha256 the migration history (app.schema_migrations)
+# compares on every run. With core.autocrlf on Windows they would otherwise check out CRLF and hash differently from CI.
+public/_headers  text eol=lf
+public/_redirects text eol=lf
+migrations/*.sql text eol=lf

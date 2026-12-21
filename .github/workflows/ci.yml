@@ -1,0 +1,65 @@
+# CI: on every push and PR, against the glowdesk-studio-ci Neon project ONLY (never glowdesk-studio or production).
+# Each run: its own Neon branch, migrated from scratch by scripts/migrate.mjs (committed files only), keyed, seeded, then
+# P-DEFINER, P-RLS-DB, a production build + P-BUNDLE on dist/, P-RLS-API, P-AUTH/P-ROLE and P-RLS-ONLY on
+# the guard-off test build, against `wrangler pages dev` on the runner. The branch is deleted in an always() step.
+# There is NO deploy and NO artifact upload in this workflow (the guard-off build never leaves the runner).
+name: ci
+# Suites: FULL on pushes to main and on workflow_dispatch (the stability bar counts only full runs on main);
+# LIGHT on rescue-1 and PR pushes: guard seeds, migrate from scratch, P-DEFINER, P-RLS-DB, P-BUNDLE and P-RLS-ONLY with its control.
+on:
+  push:
+    branches: [rescue-1, main]
+  pull_request:                     # rescue-1's own PR runs are skipped (its pushes already run), see the job's if
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}   # a manual full run does not cancel the light push run
+  cancel-in-progress: true          # a cancelled run still deletes its branch (always() step)
+jobs:
+  s4:
+    if: github.event_name != 'pull_request' || github.head_ref != 'rescue-1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # no secret at job level; only the two steps that need them get them (npm ci's install scripts and tsc never do)
+    env:
+      WRANGLER_SEND_METRICS: "false"
+      CI_SUITE: ${{ (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main') && 'full' || 'light' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: install (lockfile, integrity-checked)
+        run: npm ci --no-audit --no-fund
+      - name: tsc (BLOCKING, F4; the app and functions, no emit)
+        run: |
+          node node_modules/typescript/bin/tsc -b && node node_modules/typescript/bin/tsc -p functions
+      - name: guard seeds (migrate W1-W7, the CI Neon guard, the stale-branch sweep)
+        run: |
+          node scripts/migrate-guards.mjs
+          node ci/neon-seeds.mjs
+          node ci/sweep.mjs --seed
+      - name: probes on a per-run Neon branch (glowdesk-studio-ci)
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_PROJECT: ${{ secrets.NEON_PROJECT }}
+          PROBE_KEY: ${{ secrets.PROBE_KEY }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+        run: node ci/run.mjs
+      - name: run summary
+        if: always()
+        run: |
+          if [ -f ci/out/checks/ci-summary.json ]; then
+            node -e 'const s=require("./ci/out/checks/ci-summary.json");const l=["### CI ("+s.suite+"): "+(s.pass?"PASS":"FAIL")+" in "+s.minutes+" min",""].concat(s.steps.map(x=>"- "+(x.pass?"PASS":"FAIL")+" ["+x.sec+" s] "+x.step));require("fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY,l.join("\n")+"\n")'
+          fi
+      - name: delete this run's Neon branch (+ the stale ci-* sweep)
+        if: always()
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_PROJECT: ${{ secrets.NEON_PROJECT }}
+          PROBE_KEY: ${{ secrets.PROBE_KEY }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+        run: node ci/cleanup.mjs
